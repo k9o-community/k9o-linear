@@ -1,0 +1,444 @@
+openapi: "3.1.0"
+info:
+  title: Linear Runtime API
+  description: |
+    Runtime API of the Linear extension. It serves the webhook ingress `POST /linear`, which records Linear deliveries in
+    the project's own tables, `POST /schedules/catch-up` and `POST /schedules/ledger-purge`, which only the platform
+    scheduler may call, `GET /sync/status` to the Console page, and two operator routes that each make one Linear GraphQL
+    call through the platform's credential egress on the `linear-api` role: create an issue and add a comment. The Linear
+    connection is made for the install in the Console and added to each request by the platform; the extension holds none.
+
+    The connection asks for exactly three permissions: read, create issues and create comments. It cannot edit or delete
+    anything in Linear. The catch-up route reads Linear with queries only. Until the operator connects Linear and the platform
+    holds the credential, the catch-up route refuses with `LINEAR_CREDENTIAL_PATH_UNAVAILABLE`.
+
+    The gateway verifies the `Linear-Signature` of each delivery before the extension sees it. The gateway also refuses a
+    delivery whose signed `webhookTimestamp` is more than 300 seconds from now, and the handler is idempotent on the sha256 of
+    the signed body. A delivery whose event type is not in the install's Recorded event types setting is acknowledged and
+    counted, and nothing is stored for it.
+
+    The operator routes need the project role PROJECT_ADMIN. Each sends one fixed GraphQL document with the request's values
+    as variables, within the limits listed here, and answers ids, the issue identifier and page addresses only. A request body
+    never changes an install setting or the destination. Errors have the form `{ "error": { "code", "message", "context" } }`.
+  version: "1.4.4"
+  contact:
+    name: Kilimanjaro
+    url: https://kilimanjaro.dev
+
+servers:
+  - url: "https://{orgSlug}.{apiHost}/@{projectSlug}/extensions/linear/v1"
+    description: Linear runtime API (project-scoped, v2.5.68 URL grammar)
+    variables:
+      orgSlug:
+        default: "my-org"
+        description: Organisation slug
+      apiHost:
+        default: "api-host"
+        description: The deployment's API host, filled from deployment config by the Console and CLI
+      projectSlug:
+        default: "my-project"
+        description: Project slug (kebab-case; `[a-z][a-z0-9-]{1,62}`)
+
+tags:
+  - name: webhook
+    description: Inbound webhook ingress (signature verified by the gateway)
+  - name: sync
+    description: The scheduler-only outage catch-up and ledger purge, and the Console status read
+  - name: issues
+    description: Create an issue and add a comment (one Linear call each)
+
+paths:
+
+  /linear:
+    post:
+      operationId: webhook_receive
+      x-k9o-method: "webhooks.receive"
+      summary: Inbound Linear webhook receiver
+      description: |
+        Receives Linear webhook deliveries. The gateway verifies the signature
+        before the extension sees a delivery; a delivery with a bad signature never
+        reaches the handler.
+      tags: [webhook]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: |
+                Raw Linear webhook payload (vendor-specific shape; refer to
+                Linear webhook docs for canonical shapes per event type).
+              additionalProperties: true
+      responses:
+        "200":
+          description: Event processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  event_id: { type: string }
+                  processed: { type: boolean }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /schedules/catch-up:
+    post:
+      operationId: sync_catch_up_run
+      x-k9o-method: "sync.catchUp"
+      summary: Outage catch-up run (scheduler only)
+      description: |
+        Called hourly by the platform scheduler with an empty JSON body; any other
+        caller receives the 404 an undeclared path receives. A run reads Linear
+        (queries only, never a mutation) for issues, projects, comments and cycles
+        changed since the last sweep, minus a one hour overlap, and writes each
+        change through the same path as a webhook delivery: entity rows first, the
+        `linear_events` ledger row last. A change already in the ledger is skipped,
+        and a change older than the stored row is ledgered without overwriting it.
+        A run is bounded to 20 pages and 1,000 changes; progress is saved after every
+        page and the next run resumes there. On a Linear rate-limit response the run
+        stops, records where it stopped and does not call Linear again before the
+        reset time Linear gave.
+
+        The run sends each query to `https://api.linear.app/graphql` with the
+        install's connected Linear credential, which the platform holds; the
+        extension never sees it, and the credential asks for read access only.
+        Until the operator connects Linear and the platform holds the credential,
+        the route refuses with 503 `LINEAR_CREDENTIAL_PATH_UNAVAILABLE` (the body's
+        `details.refusal` names the platform's refusal and `details.retryable` says whether the next scheduled run can succeed without an operator reconnecting Linear), and records
+        no run as complete.
+      tags: [sync]
+      responses:
+        "200":
+          description: The run finished or stopped, and recorded where
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [complete, partial, rate_limited, deferred] }
+                  run_id: { type: string }
+                  watermark: { type: [string, "null"] }
+                  retry_not_before: { type: [string, "null"] }
+                  counts:
+                    type: object
+                    properties:
+                      pages: { type: integer }
+                      fetched: { type: integer }
+                      applied: { type: integer }
+                      duplicates: { type: integer }
+                      stale: { type: integer }
+        "503":
+          description: Linear is not connected for the install, or the platform holds no credential for it, so the send was refused (`LINEAR_CREDENTIAL_PATH_UNAVAILABLE`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /schedules/ledger-purge:
+    post:
+      operationId: sync_ledger_purge_run
+      x-k9o-method: "sync.purge"
+      summary: Daily ledger purge (scheduler only)
+      description: |
+        Called daily by the platform scheduler with an empty JSON body; any other
+        caller receives the 404 an undeclared path receives. A run deletes
+        `linear_events` rows whose `received_at` is older than 90 days, oldest
+        first, in at most 5 batches of up to 1,000 rows. It never deletes the
+        outage catch-up's state row (`catch-up:state`) or the newest catch-up run
+        row, and never deletes a row whose `received_at` is missing or not a date.
+        The response says whether rows older than the cutoff remain; the next
+        daily run continues. If a query or the delete call fails, the run stops,
+        deletes nothing further and returns 502 `LINEAR_LEDGER_PURGE_FAILED`.
+      tags: [sync]
+      responses:
+        "200":
+          description: The run finished or stopped at its batch limit
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [complete, partial, skipped] }
+                  reason: { type: string, enum: [retention_unavailable], description: "Present when status is skipped: the retention setting could not be read or is not a whole number from 7 to 365; nothing was deleted." }
+                  message: { type: string }
+                  retention_days: { type: integer }
+                  retention_source: { type: string }
+                  cutoff: { type: string, format: date-time }
+                  deleted: { type: integer }
+                  batches: { type: integer }
+                  remaining: { type: boolean }
+        "502":
+          description: The purge stopped on an error (`LINEAR_LEDGER_PURGE_FAILED`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /sync/status:
+    get:
+      operationId: sync_status_get
+      x-k9o-method: "sync.status"
+      summary: Sync state for the Console page
+      description: |
+        Called by the Console page with an operator session (role PROJECT_VIEWER or
+        above). Reads the extension's own `linear_events` ledger and answers with
+        event counts per resource type and the outage catch-up's last run times.
+        It makes no Linear call and holds no credential. The outage catch-up's
+        bookkeeping rows (`catch-up:state` and the run rows) are not counted as
+        events. Times are epoch seconds. The ledger is read up to 1,000 rows, so
+        counts are approximate once `approximate` is true. A new install with no
+        rows answers 200 with an empty `per_resource`.
+      tags: [sync]
+      parameters:
+        - name: installationId
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+          description: The Linear organization id the page is showing.
+      responses:
+        "200":
+          description: The sync state, possibly empty
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [installation_id, account_id, per_resource, count_cap, approximate]
+                properties:
+                  installation_id: { type: string }
+                  account_id: { type: string }
+                  last_sync_started_at: { type: integer, format: int64, description: Epoch seconds the open catch-up sweep began; absent when none is open }
+                  last_sync_completed_at: { type: integer, format: int64, description: Epoch seconds the catch-up last finished a sweep; absent before the first }
+                  per_resource:
+                    type: array
+                    items:
+                      type: object
+                      required: [resource_type, last_cursor, events_consumed]
+                      properties:
+                        resource_type: { type: string }
+                        last_cursor: { type: string, description: Always empty }
+                        events_consumed: { type: integer }
+                        last_event_at: { type: integer, format: int64, description: Epoch seconds of the newest ledger row of this type }
+                  count_cap: { type: integer }
+                  approximate: { type: boolean }
+        "400":
+          description: installationId is missing or blank (`invalid_request`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /issues:
+    post:
+      operationId: issues_create
+      x-k9o-method: "issues.create"
+      summary: Create an issue
+      description: |
+        Makes one Linear call (`issueCreate`). Fields other than the four listed, including an assignee, project, labels, a due
+        date or an estimate, are ignored.
+      tags: [issues]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [team_id, title]
+              properties:
+                team_id: { type: string, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+                title: { type: string, minLength: 1, maxLength: 255 }
+                description: { type: string, minLength: 1, maxLength: 65536 }
+                priority: { type: integer, minimum: 0, maximum: 4, description: "0=none 1=urgent 2=high 3=normal 4=low" }
+              additionalProperties: true
+      responses:
+        "201":
+          description: The issue was created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IssueRef" }
+        "400":
+          description: "The body or a parameter is not valid (INVALID_REQUEST_BODY), or Linear refused the request (LINEAR_GRAPHQL_QUERY_INVALID). Nothing from Linear's text is passed on."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: "No signed-in operator."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: "The operator lacks PROJECT_ADMIN."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "LINEAR_ISSUE_NOT_FOUND: Linear could not find the issue or team, or the connected account cannot see it."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no Linear connection is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "413":
+          description: "The request body is over 1 MiB."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: Linear could not be reached or answered with an error. The Linear status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "settings_unavailable, rate_counter_unavailable (nothing was sent) or LINEAR_API_RATE_LIMITED."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+  /issues/{issue_id}/comments:
+    post:
+      operationId: issue_comment_create
+      x-k9o-method: "issues.comment"
+      summary: Add a comment to an issue
+      description: |
+        Makes one Linear call (`commentCreate`). The issue id goes into a GraphQL variable, never into a path. A parent
+        comment id is ignored.
+      tags: [issues]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      parameters:
+        - name: issue_id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 65536, description: "Markdown-formatted comment body" }
+              additionalProperties: true
+      responses:
+        "201":
+          description: The comment was created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CommentRef" }
+        "400":
+          description: "The body or a parameter is not valid (INVALID_REQUEST_BODY), or Linear refused the request (LINEAR_GRAPHQL_QUERY_INVALID). Nothing from Linear's text is passed on."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: "No signed-in operator."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: "The operator lacks PROJECT_ADMIN."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "LINEAR_ISSUE_NOT_FOUND: Linear could not find the issue or team, or the connected account cannot see it."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no Linear connection is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "413":
+          description: "The request body is over 1 MiB."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: Linear could not be reached or answered with an error. The Linear status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "settings_unavailable, rate_counter_unavailable (nothing was sent) or LINEAR_API_RATE_LIMITED."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+components:
+  schemas:
+
+    IssueRef:
+      type: object
+      description: Each field is present only when Linear's value has the expected form.
+      properties:
+        id: { type: string }
+        identifier: { type: string, description: "Human-readable identifier e.g. ENG-42" }
+        url: { type: string, format: uri, description: "A linear.app page address" }
+
+    CommentRef:
+      type: object
+      description: Each field is present only when Linear's value has the expected form.
+      properties:
+        id: { type: string }
+        url: { type: string, format: uri, description: "A linear.app page address" }
+
+    ErrorBody:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            context: { type: object, additionalProperties: true }
+
+    K9oErrorEnvelope:
+      type: object
+      description: |
+        The Kilimanjaro error envelope: a `code`, a `message`, and optionally a `correlationId` and `details`.
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        correlationId: { type: string }
+        details:
+          type: object
+          additionalProperties: true
+
